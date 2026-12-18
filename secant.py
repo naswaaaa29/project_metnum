@@ -243,4 +243,3 @@ if __name__ == "__main__":
             print("\nTerima kasih telah menggunakan program!")
             print("Program selesai.")
             break
-'

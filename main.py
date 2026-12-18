@@ -2,665 +2,634 @@ import importlib.util
 import math
 import os
 import sys
-import time
-from typing import Callable, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-if BASE_DIR not in sys.path:
-    sys.path.insert(0, BASE_DIR)
+BASE = os.path.dirname(os.path.abspath(__file__))
+if BASE not in sys.path:
+    sys.path.insert(0, BASE)
 
-# Memuat modul lain
-def _muat_modul(nama_file: str):
-    path = os.path.join(BASE_DIR, nama_file)
-    if not os.path.exists(path):
-        print(f"[FATAL] File '{nama_file}' tidak ditemukan di {BASE_DIR}.")
-        sys.exit(1)
-    spec = importlib.util.spec_from_file_location(
-        nama_file.replace("-", "_").replace(".py", ""), path
-    )
+# Konstanta
+TOLERANSI = 1e-6                 # default sama dengan file metode lain
+TANPA_BATAS = sys.maxsize        # "tidak ada batas iterasi"
+BATAS_DIVERGEN = 1e12            # |x| di atas ini dianggap divergen
+JENDELA_STAGNAN = 5000           # iterasi berturut-turut tanpa kemajuan => berhenti
+LEBAR = 78
+
+TAHAP_LOKALISASI = [
+    (-10.0, 10.0, 0.5),      # default pada lokalisasi-akar.py
+    (-10.0, 10.0, 0.1),
+    (-100.0, 100.0, 0.5),
+    (-100.0, 100.0, 0.1),
+    (-1000.0, 1000.0, 0.5),
+]
+
+
+# Memuat modul (nama file memakai tanda hubung, jadi tidak bisa 'import' biasa)
+def _muat_modul(nama_berkas: str, nama_modul: str):
+    jalur = os.path.join(BASE, nama_berkas)
+    if not os.path.isfile(jalur):
+        raise FileNotFoundError(f"File '{nama_berkas}' tidak ditemukan di folder {BASE}.")
+    spec = importlib.util.spec_from_file_location(nama_modul, jalur)
     modul = importlib.util.module_from_spec(spec)
+    sys.modules[nama_modul] = modul
     spec.loader.exec_module(modul)
     return modul
 
-
 try:
-    import input as parser_input  # input.py (parser persamaan berbasis sympy)
-except ImportError as err:
-    print(f"[FATAL] Gagal memuat input.py / sympy: {err}")
-    print("Pasang sympy dahulu dengan:  pip install sympy")
+    import input as modul_input                         # input.py (parser + g(x))
+    mod_lokalisasi = _muat_modul("lokalisasi-akar.py", "lokalisasi_akar_mod")
+    mod_bagi_dua = _muat_modul("bagi-dua.py", "bagi_dua_mod")
+    mod_posisi_palsu = _muat_modul("posisi-palsu.py", "posisi_palsu_mod")
+    mod_titik_tetap = _muat_modul("iterasi-titik-tetap.py", "titik_tetap_mod")
+except ModuleNotFoundError as err:
+    print(f"[ERROR] Pustaka belum terpasang: {err}. Jalankan: pip install sympy")
+    sys.exit(1)
+except (FileNotFoundError, SyntaxError) as err:
+    print(f"[ERROR] Gagal memuat program pendukung: {err}")
     sys.exit(1)
 
-ParserError = parser_input.ParserError
-parse_persamaan = parser_input.parse_persamaan
-usulkan_g = parser_input.usulkan_g
-
-m_bagi_dua = _muat_modul("bagi-dua.py")
-m_posisi_palsu = _muat_modul("posisi-palsu.py")
-m_titik_tetap = _muat_modul("iterasi-titik-tetap.py")
-m_lokalisasi = _muat_modul("lokalisasi-akar.py")
-
-GARIS = "=" * 78
-GARIS_TIPIS = "-" * 78
-
-NAMA_METODE = {
-    1: "Bagi Dua",
-    2: "Posisi Palsu",
-    3: "Iterasi Titik Tetap",
-    4: "Newton-Raphson",
-    5: "Talibusur (Secant)",
-}
+ParserError = modul_input.ParserError
 
 
-# Input & validasi
-class BatalInput(Exception): #Dilempar jika pengguna mengetik 'batal' pada prompt angka.
+# Struktur data hasil & penjaga iterasi
+@dataclass
+class HasilMetode:
+    nama: str
+    persamaan_aktif: List[str]
+    tebakan: str
+    baris: List[Tuple] = field(default_factory=list)
+    akar: Optional[float] = None
+    fakar: Optional[float] = None
+    jumlah_iterasi: int = 0
+    konvergen: bool = False
+    pesan: str = ""
+    catatan: List[str] = field(default_factory=list)
+
+class IterasiTerhenti(ArithmeticError):
     pass
 
-def _tanya(pesan: str) -> str:
-    try:
-        return input(pesan).strip()
-    except EOFError:
-        print("\nInput berakhir. Program ditutup.")
-        sys.exit(0)
+class PenjagaIterasi:
+    def __init__(self, f):
+        self.f = f
+        self.dilihat = set()
+        self.terbaik = float("inf")
+        self.tanpa_kemajuan = 0
 
-def baca_angka(
-    pesan: str,
-    default: Optional[float] = None,
-    harus_positif: bool = False,
-) -> float: # Baca bilangan real dengan validasi. Koma desimal diterima (1,5 -> 1.5).
-    while True:
-        s = _tanya(pesan)
-        if s.lower() == "batal":
-            raise BatalInput()
-        if not s and default is not None:
-            return default
-        try:
-            nilai = float(s.replace(",", "."))
-        except ValueError:
-            print("  [!] Input harus berupa angka (contoh: 2, -1.5, 1e-6).")
-            continue
-        if not math.isfinite(nilai):
-            print("  [!] Angka tidak boleh tak hingga / NaN.")
-            continue
-        if harus_positif and nilai <= 0:
-            print("  [!] Nilai harus lebih besar dari 0.")
-            continue
-        return nilai
-
-def baca_bulat_positif(pesan: str, default: Optional[int] = None, maksimum: int = 100000) -> int:
-    while True:
-        s = _tanya(pesan)
-        if s.lower() == "batal":
-            raise BatalInput()
-        if not s and default is not None:
-            return default
-        try:
-            nilai = int(s)
-        except ValueError:
-            print("  [!] Input harus berupa bilangan bulat (contoh: 100).")
-            continue
-        if nilai <= 0:
-            print("  [!] Nilai harus lebih besar dari 0.")
-            continue
-        if nilai > maksimum:
-            print(f"  [!] Terlalu besar, maksimum {maksimum}.")
-            continue
-        return nilai
-
-def baca_persamaan():
-    print("\nMasukkan persamaan non linear f(x) = 0.")
-    print("Contoh : x^3 - 2x - 5   |   e^x - 5x   |   cos(x) = x   |   x^2 - 4 = 0")
-    print("Fungsi : sin cos tan asin acos atan sinh cosh tanh exp ln log sqrt abs | konstanta: pi, e")
-    while True:
-        teks = _tanya("\nf(x) = ")
-        try:
-            p = parse_persamaan(teks)
-            print(f"  -> {p}")
-            return p
-        except ParserError as err:
-            print(f"  [!] Persamaan tidak valid: {err}")
-
-def baca_parameter_umum() -> Tuple[float, int]:
-    tol = baca_angka("Toleransi (Enter = 1e-6)      : ", default=1e-6, harus_positif=True)
-    maks = baca_bulat_positif("Maks iterasi (Enter = 100)   : ", default=100)
-    return tol, maks
-
-
-# Evaluasi aman & validasi selang
-def f_aman(f: Callable[[float], float], x: float) -> Tuple[Optional[float], Optional[str]]:
-    try:
-        return f(x), None
-    except ArithmeticError as err:
-        return None, str(err)
-
-def validasi_selang(f, a: float, b: float) -> Tuple[bool, str]: # Validasi selang [a, b] untuk metode tertutup (bagi dua & posisi palsu).
-    if a == b:
-        return False, "Batas a dan b tidak boleh sama."
-    fa, err_a = f_aman(f, a)
-    if err_a:
-        return False, f"f(a) tidak terdefinisi: {err_a}"
-    fb, err_b = f_aman(f, b)
-    if err_b:
-        return False, f"f(b) tidak terdefinisi: {err_b}"
-    if fa * fb > 0:
-        return False, (
-            f"f(a) = {fa:.4g} dan f(b) = {fb:.4g} bertanda sama -> akar belum terkurung di "
-            f"[{a:g}, {b:g}]. Pilih selang lain atau gunakan menu Lokalisasi Akar."
-        )
-    return True, ""
-
-def baca_selang(f) -> Tuple[float, float]:
-    while True:
-        a = baca_angka("Batas bawah a               : ")
-        b = baca_angka("Batas atas  b               : ")
-        if a > b:
-            a, b = b, a
-            print(f"  (a dan b ditukar otomatis menjadi a = {a:g}, b = {b:g})")
-        ok, pesan = validasi_selang(f, a, b)
-        if ok:
-            return a, b
-        print(f"  [!] {pesan}")
-        print("      Coba lagi (atau ketik 'batal' untuk kembali ke menu).")
-
-
-# Newton-Raphson & Secant (inti perhitungan mengembalikan tabel, bukan print)
-def newton_raphson(p, x0: float, tol: float, maks: int):
-    """Mengembalikan (akar, tabel, konvergen, pesan).
-    Baris tabel: (i, x_n, f(x_n), f'(x_n), x_{n+1}, galat)"""
-    tabel = []
-    xn = x0
-    for i in range(1, maks + 1):
-        try:
-            fx = p.f(xn)
-            dfx = p.df(xn)
-        except ArithmeticError as err:
-            return None, tabel, False, (
-                f"Berhenti di iterasi {i}: {err}\nCoba tebakan awal x0 yang lain."
+    def periksa(self, x: float, fx: Optional[float] = None) -> None:
+        if not math.isfinite(x):
+            raise IterasiTerhenti("Nilai iterasi menjadi tak hingga/NaN.")
+        if abs(x) > BATAS_DIVERGEN:
+            raise IterasiTerhenti(
+                f"Iterasi divergen (|x| melebihi {BATAS_DIVERGEN:.0e})."
             )
-        if abs(dfx) < 1e-14:
-            return None, tabel, False, (
-                f"Berhenti di iterasi {i}: f'({xn:.6g}) = 0 (garis singgung mendatar).\n"
-                "Newton-Raphson tidak dapat dilanjutkan, ganti tebakan awal x0."
+        kunci = round(x, 12)
+        if kunci in self.dilihat:
+            raise IterasiTerhenti(
+                "Iterasi berulang pada nilai yang sama (siklus), tidak akan konvergen."
             )
-        x_baru = xn - fx / dfx
-        galat = abs(x_baru - xn)
-        tabel.append((i, xn, fx, dfx, x_baru, galat))
+        self.dilihat.add(kunci)
 
-        if abs(x_baru) > 1e12:
-            return None, tabel, False, f"Iterasi divergen (nilai membesar) pada iterasi ke-{i}."
-
-        try:
-            f_baru = p.f(x_baru)
-        except ArithmeticError:
-            f_baru = None
-
-        if galat < tol or (f_baru is not None and abs(f_baru) < tol):
-            return x_baru, tabel, True, f"Konvergen setelah {i} iterasi."
-        xn = x_baru
-    return xn, tabel, False, f"Belum mencapai toleransi {tol:g} setelah {maks} iterasi."
-
-
-def secant(f, x0: float, x1: float, tol: float, maks: int): # Mengembalikan (akar, tabel, konvergen, pesan).  Baris tabel: (i, x_{i-1}, x_i, f(x_{i-1}), f(x_i), x_{i+1}, galat)
-    tabel = []
-    try:
-        f0, f1 = f(x0), f(x1)
-    except ArithmeticError as err:
-        return None, tabel, False, f"Nilai awal tidak valid: {err}"
-
-    for i in range(1, maks + 1):
-        penyebut = f1 - f0
-        if abs(penyebut) < 1e-300:
-            return None, tabel, False, (
-                f"Berhenti di iterasi {i}: f(x_i) - f(x_(i-1)) = 0 (pembagian dengan nol).\n"
-                "Coba pasangan tebakan awal x0, x1 yang lain."
-            )
-        x2 = x1 - f1 * (x1 - x0) / penyebut
-        if not math.isfinite(x2) or abs(x2) > 1e12:
-            return None, tabel, False, f"Iterasi divergen pada iterasi ke-{i}."
-        galat = abs(x2 - x1)
-        tabel.append((i, x0, x1, f0, f1, x2, galat))
-        try:
-            f2 = f(x2)
-        except ArithmeticError as err:
-            return None, tabel, False, f"Berhenti di iterasi {i}: {err}"
-        if galat < tol or abs(f2) < tol:
-            return x2, tabel, True, f"Konvergen setelah {i} iterasi."
-        x0, f0, x1, f1 = x1, f1, x2, f2
-    return x1, tabel, False, f"Belum mencapai toleransi {tol:g} setelah {maks} iterasi."
-
-def cetak_tabel_newton(tabel):
-    kepala = ("Iter", "x_n", "f(x_n)", "f'(x_n)", "x_{n+1}", "Galat |dx|")
-    lebar = (4, 16, 16, 16, 16, 14)
-    h = " ".join(f"{k:>{w}}" for k, w in zip(kepala, lebar))
-    print(h)
-    print("-" * len(h))
-    for i, xn, fx, dfx, xb, g in tabel:
-        print(f"{i:>4} {xn:>16.8f} {fx:>16.6e} {dfx:>16.6e} {xb:>16.8f} {g:>14.3e}")
-
-def cetak_tabel_secant(tabel):
-    kepala = ("Iter", "x_(i-1)", "x_i", "f(x_(i-1))", "f(x_i)", "x_(i+1)", "Galat |dx|")
-    lebar = (4, 14, 14, 14, 14, 14, 13)
-    h = " ".join(f"{k:>{w}}" for k, w in zip(kepala, lebar))
-    print(h)
-    print("-" * len(h))
-    for i, a, b, fa, fb, c, g in tabel:
-        print(f"{i:>4} {a:>14.8f} {b:>14.8f} {fa:>14.4e} {fb:>14.4e} {c:>14.8f} {g:>13.3e}")
-
-
-# Pembungkus: jalankan satu metode -> hasil seragam (dict)
-def _hasil(nomor, akar, tabel, ok, pesan, p, galat_idx, waktu):
-    galat = tabel[-1][galat_idx] if tabel else None
-    fakar = None
-    if akar is not None:
-        fakar, _ = f_aman(p.f, akar)
-        if ok and abs(akar) > 1e6:
-            ok = False
-            pesan += (
-                "\nPERINGATAN: nilai x sangat besar -> iterasi menuju tak hingga "
-                "(f(x) mendekati 0 hanya secara asimtot), bukan akar sebenarnya."
-            )
-        elif ok and (fakar is None or abs(fakar) > 1.0):
-            ok = False
-            pesan += (
-                "\nPERINGATAN: |f(akar)| masih besar -> titik ini bukan akar sebenarnya "
-                "(kemungkinan titik diskontinu / asimtot, mis. 1/x atau tan(x))."
-            )
-    return {
-        "nomor": nomor,
-        "metode": NAMA_METODE[nomor],
-        "akar": akar,
-        "fakar": fakar,
-        "iterasi": len(tabel),
-        "galat": galat,
-        "ok": ok,
-        "pesan": pesan,
-        "tabel": tabel,
-        "waktu": waktu,
-    }
-
-
-def _aman(nomor, fungsi_jalan, p, galat_idx): #Jalankan metode; bila terjadi galat numerik di tengah jalan, kembalikan hasil 'gagal' yang rapi.
-    t = time.perf_counter()
-    try:
-        akar, tabel, ok, pesan = fungsi_jalan()
-    except (ArithmeticError, ValueError, OverflowError) as err:
-        return _hasil(
-            nomor, None, [], False,
-            f"Perhitungan berhenti karena galat numerik: {err}\n"
-            "Fungsi tidak terdefinisi di salah satu titik iterasi (mis. pembagian dengan nol / akar negatif).",
-            p, galat_idx, time.perf_counter() - t,
-        )
-    return _hasil(nomor, akar, tabel, ok, pesan, p, galat_idx, time.perf_counter() - t)
-
-def jalankan_bagi_dua(p, a, b, tol, maks):
-    return _aman(1, lambda: m_bagi_dua.bagi_dua(p.f, a, b, tol, maks), p, 7)
-
-def jalankan_posisi_palsu(p, a, b, tol, maks):
-    return _aman(2, lambda: m_posisi_palsu.posisi_palsu(p.f, a, b, tol, maks), p, 7)
-
-def jalankan_titik_tetap(p, fg, x0, tol, maks):
-    return _aman(
-        3,
-        lambda: m_titik_tetap.iterasi_titik_tetap(
-            f=p.f, g=fg.g, dg=fg.dg, x0=x0, toleransi=tol, maks_iterasi=maks
-        ),
-        p, 5,
-    )
-
-def jalankan_newton(p, x0, tol, maks):
-    return _aman(4, lambda: newton_raphson(p, x0, tol, maks), p, 5)
-
-def jalankan_secant(p, x0, x1, tol, maks):
-    return _aman(5, lambda: secant(p.f, x0, x1, tol, maks), p, 6)
-
-def cetak_tabel_metode(nomor: int, tabel):
-    if not tabel:
-        return
-    if nomor == 1:
-        m_bagi_dua.cetak_tabel(tabel)
-    elif nomor == 2:
-        m_posisi_palsu.cetak_tabel(tabel)
-    elif nomor == 3:
-        m_titik_tetap.cetak_tabel(tabel)
-    elif nomor == 4:
-        cetak_tabel_newton(tabel)
-    elif nomor == 5:
-        cetak_tabel_secant(tabel)
-
-def cetak_hasil(p, h: dict, info: str = ""):
-    print("\n" + GARIS)
-    print(f"  HASIL METODE {h['metode'].upper()}")
-    print(GARIS)
-    print(f"  Persamaan        : f(x) = {p.expr}")
-    if info:
-        print(f"  {info}")
-    print(f"  Status           : {'BERHASIL' if h['ok'] else 'GAGAL / BELUM KONVERGEN'}")
-    print(f"  Keterangan       : {h['pesan']}")
-    if h["akar"] is not None:
-        print(f"  Hampiran akar    : x = {h['akar']:.10f}")
-        if h["fakar"] is not None:
-            print(f"  Nilai f(akar)    : {h['fakar']:.3e}")
-        print(f"  Jumlah iterasi   : {h['iterasi']}")
-        if h["galat"] is not None:
-            print(f"  Galat akhir      : {h['galat']:.3e}")
-    print(GARIS)
-
-
-# Lokalisasi akar (tabulasi) & pemilihan selang
-def lokalisasi(p, tampilkan_tabel: bool = True):
-    """Jalankan lokalisasi akar. Mengembalikan list SelangAkar (bisa kosong)."""
-    print("\n--- Lokalisasi Akar (Tabulasi) ---")
-    while True:
-        x_min = baca_angka("Batas bawah x_min (Enter = -10) : ", default=-10.0)
-        x_max = baca_angka("Batas atas  x_max (Enter = 10)  : ", default=10.0)
-        if x_min < x_max:
-            break
-        print("  [!] x_min harus lebih kecil dari x_max.")
-    while True:
-        step = baca_angka("Lebar langkah (Enter = 0.5)       : ", default=0.5, harus_positif=True)
-        if (x_max - x_min) / step <= 200000:
-            break
-        print("  [!] Jumlah titik terlalu banyak (maks 200.000). Perbesar lebar langkah.")
-
-    daftar, tabel, ada, pesan = m_lokalisasi.lokalisasi_akar(p, x_min, x_max, step)
-    if tampilkan_tabel and tabel:
-        if len(tabel) <= 80:
-            print()
-            m_lokalisasi.cetak_tabel(tabel)
+        if fx is None:
+            fx = self.f(x)
+        if abs(fx) < self.terbaik:
+            self.terbaik = abs(fx)
+            self.tanpa_kemajuan = 0
         else:
-            print(f"\n(Tabel {len(tabel)} baris terlalu panjang; hanya baris perubahan tanda ditampilkan.)")
-            for no, xv, fv, ket in tabel:
-                if fv is not None and ket != "-":
-                    print(f"  x = {xv:>10.6f}   f(x) = {fv:>14.6e}   {ket}")
-    print("\n" + pesan)
-    if ada:
-        m_lokalisasi.cetak_daftar_selang(daftar)
-    return daftar
+            self.tanpa_kemajuan += 1
+            if self.tanpa_kemajuan >= JENDELA_STAGNAN:
+                raise IterasiTerhenti(
+                    f"Tidak ada kemajuan setelah {JENDELA_STAGNAN} iterasi berturut-turut "
+                    "(|f(x)| tidak mengecil), iterasi dihentikan."
+                )
 
-def menu_lokalisasi(p):
-    print("\n=== LOKALISASI AKAR (METODE TABULASI) ===")
-    print("(ketik 'batal' untuk kembali)")
-    lokalisasi(p)
 
-def pilih_selang_atau_manual(p) -> Tuple[float, float]: # Pilih selang hasil lokalisasi otomatis atau ketik manual. Mengembalikan (a, b).
-    print("\nCara menentukan selang:")
-    print("  1. Ketik manual")
-    print("  2. Cari otomatis dengan lokalisasi akar")
-    while True:
-        pil = _tanya("Pilih (1/2, Enter = 1): ") or "1"
-        if pil in ("1", "2"):
-            break
-        print("  [!] Pilih 1 atau 2.")
-    if pil == "1":
-        return baca_selang(p.f)
+class KeluarProgram(Exception):
+    pass
 
-    daftar = lokalisasi(p, tampilkan_tabel=False)
-    daftar = [s for s in daftar if not s.tepat]
-    if not daftar:
-        print("  Tidak ada selang yang bisa dipakai. Masukkan selang secara manual.")
-        return baca_selang(p.f)
-    nomor = baca_bulat_positif(
-        f"Pilih nomor selang (1-{len(daftar)}): ", maksimum=len(daftar)
+def tanya(pesan: str) -> str:
+    try:
+        return input(pesan)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        raise KeluarProgram()
+
+def garis(ch: str = "=") -> None:
+    print(ch * LEBAR)
+
+def fmt(v: Optional[float], bentuk: str) -> str:
+    return "-" if v is None else format(v, bentuk)
+
+
+# Validasi hasil akhir
+def akar_valid(fakar: float, fa: float, fb: float) -> bool:
+    """
+    Memastikan hampiran benar-benar akar, bukan titik singular (mis. 1/x, tan x)
+    yang juga memberi perubahan tanda. Akar valid bila |f(akar)| kecil.
+    """
+    batas = max(1e-3, 1e-4 * max(abs(fa), abs(fb)))
+    return abs(fakar) <= batas
+
+
+def selesaikan(hasil: HasilMetode, p, s) -> HasilMetode:
+    """Isi f(akar), validasi akar, dan beri catatan bila perlu."""
+    if hasil.akar is None:
+        hasil.konvergen = False
+        return hasil
+
+    try:
+        hasil.fakar = p.f(hasil.akar)
+    except ArithmeticError as err:
+        hasil.konvergen = False
+        hasil.pesan += f" f(akar) tidak dapat dihitung: {err}"
+        return hasil
+
+    if hasil.konvergen and not akar_valid(hasil.fakar, s.fa, s.fb):
+        hasil.konvergen = False
+        hasil.pesan = (
+            f"Iterasi berhenti di x = {hasil.akar:.8g} tetapi |f(x)| = "
+            f"{abs(hasil.fakar):.3e} masih besar; kemungkinan titik singular/"
+            "diskontinu, bukan akar sebenarnya."
+        )
+    elif hasil.konvergen and not (min(s.a, s.b) - 1e-9 <= hasil.akar <= max(s.a, s.b) + 1e-9):
+        hasil.catatan.append(
+            f"Akar x = {hasil.akar:.8g} berada di luar selang [{s.a:.6g}, {s.b:.6g}] "
+            "(metode terbuka dapat berpindah ke akar lain)."
+        )
+    return hasil
+
+
+def gagal(hasil: HasilMetode, pesan: str) -> HasilMetode:
+    hasil.konvergen = False
+    hasil.pesan = pesan
+    if hasil.baris:
+        hasil.akar = hasil.baris[-1][1]
+        hasil.fakar = hasil.baris[-1][2]
+    return hasil
+
+
+def hasil_akar_eksak(nama: str, persamaan: List[str], s) -> HasilMetode:
+    return HasilMetode(
+        nama=nama,
+        persamaan_aktif=persamaan,
+        tebakan=f"Akar eksak pada x = {s.a:.10g}",
+        baris=[(0, s.a, s.fa, None)],
+        akar=s.a,
+        fakar=s.fa,
+        jumlah_iterasi=0,
+        konvergen=True,
+        pesan="Akar eksak ditemukan saat lokalisasi (f(x) = 0), tidak perlu iterasi.",
     )
-    s = daftar[nomor - 1]
-    return s.a, s.b
 
 
-# Menu tiap metode
-def menu_bagi_dua(p):
-    print("\n=== METODE BAGI DUA (BISECTION) ===")
-    print("Rumus: c = (a + b) / 2   (ketik 'batal' untuk kembali)")
-    a, b = pilih_selang_atau_manual(p)
-    tol, maks = baca_parameter_umum()
-    h = jalankan_bagi_dua(p, a, b, tol, maks)
-    print()
-    cetak_tabel_metode(1, h["tabel"])
-    cetak_hasil(p, h, f"Selang awal       : [{a:g}, {b:g}]")
-
-def menu_posisi_palsu(p):
-    print("\n=== METODE POSISI PALSU (REGULA FALSI) ===")
-    print("Rumus: c = b - f(b)(b - a) / (f(b) - f(a))   (ketik 'batal' untuk kembali)")
-    a, b = pilih_selang_atau_manual(p)
-    tol, maks = baca_parameter_umum()
-    h = jalankan_posisi_palsu(p, a, b, tol, maks)
-    print()
-    cetak_tabel_metode(2, h["tabel"])
-    cetak_hasil(p, h, f"Selang awal       : [{a:g}, {b:g}]")
-
-def baca_x0_valid(p, pesan: str) -> float:
-    while True:
-        x0 = baca_angka(pesan)
-        _, err = f_aman(p.f, x0)
-        if err is None:
-            return x0
-        print(f"  [!] f(x0) tidak terdefinisi: {err}")
-
-def menu_titik_tetap(p):
-    print("\n=== METODE ITERASI TITIK TETAP ===")
-    print("Rumus: x_(n+1) = g(x_n)   (ketik 'batal' untuk kembali)")
-    x0 = baca_x0_valid(p, "Tebakan awal x0              : ")
-    fg = m_titik_tetap.pilih_fungsi_g(p, x0)
-    tol, maks = baca_parameter_umum()
-    h = jalankan_titik_tetap(p, fg, x0, tol, maks)
-    print(f"\nFungsi iterasi yang dipakai: x = {fg.expr}\n")
-    cetak_tabel_metode(3, h["tabel"])
-    cetak_hasil(p, h, f"Tebakan awal x0   : {x0:g}   |  g(x) = {fg.expr}")
-
-def menu_newton(p):
-    print("\n=== METODE NEWTON-RAPHSON ===")
-    print("Rumus: x_(n+1) = x_n - f(x_n)/f'(x_n)   (ketik 'batal' untuk kembali)")
-    print(f"  f'(x) = {p.turunan}")
-    x0 = baca_x0_valid(p, "Tebakan awal x0              : ")
-    tol, maks = baca_parameter_umum()
-    h = jalankan_newton(p, x0, tol, maks)
-    print()
-    cetak_tabel_metode(4, h["tabel"])
-    cetak_hasil(p, h, f"Tebakan awal x0   : {x0:g}")
-
-def menu_secant(p):
-    print("\n=== METODE TALIBUSUR / SECANT ===")
-    print("Rumus: x_(i+1) = x_i - f(x_i)(x_i - x_(i-1)) / (f(x_i) - f(x_(i-1)))")
-    print("(ketik 'batal' untuk kembali)")
-    while True:
-        x0 = baca_x0_valid(p, "Tebakan awal x0              : ")
-        x1 = baca_x0_valid(p, "Tebakan awal x1              : ")
-        if x0 == x1:
-            print("  [!] x0 dan x1 harus berbeda.")
-            continue
-        break
-    tol, maks = baca_parameter_umum()
-    h = jalankan_secant(p, x0, x1, tol, maks)
-    print()
-    cetak_tabel_metode(5, h["tabel"])
-    cetak_hasil(p, h, f"Tebakan awal     : x0 = {x0:g}, x1 = {x1:g}")
+# ----------------------------------------------------------------------------
+# Kelima metode
+# ----------------------------------------------------------------------------
+def _persamaan_dasar(p) -> List[str]:
+    return [f"f(x) = {p.expr}"]
 
 
-# Perbandingan 5 metode
-def akar_referensi(p, a: float, b: float) -> Optional[float]: # Akar pembanding berpresisi tinggi (bagi dua 200 langkah pada selang pengurung akar).
+def metode_bagi_dua(p, s) -> HasilMetode:
+    nama = "BAGI DUA (BISECTION)"
+    persamaan = _persamaan_dasar(p) + ["c = (a + b) / 2"]
+    if s.tepat:
+        return hasil_akar_eksak(nama, persamaan, s)
+
+    h = HasilMetode(nama, persamaan, f"Selang awal [a, b] = [{s.a:.6g}, {s.b:.6g}]")
     try:
-        fa, fb = p.f(a), p.f(b)
-        if fa == 0:
-            return a
-        if fb == 0:
-            return b
-        if fa * fb > 0:
-            return None
-        for _ in range(200):
-            c = (a + b) / 2
-            fc = p.f(c)
-            if fc == 0:
-                return c
-            if fa * fc < 0:
-                b, fb = c, fc
-            else:
-                a, fa = c, fc
-        return (a + b) / 2
-    except ArithmeticError:
-        return None
+        akar, tabel, ok, pesan = mod_bagi_dua.bagi_dua(p.f, s.a, s.b, TOLERANSI, TANPA_BATAS)
+    except ArithmeticError as err:
+        return gagal(h, f"Perhitungan berhenti karena galat numerik: {err}")
 
-def menu_perbandingan(p):
-    print("\n=== PERBANDINGAN 5 METODE ===")
-    print("Satu persamaan, satu selang, lima metode dijalankan sekaligus.")
-    print("(ketik 'batal' pada isian angka untuk kembali)")
-    a, b = pilih_selang_atau_manual(p)
-    tol, maks = baca_parameter_umum()
+    h.baris = [(r[0], r[3], r[6], r[7]) for r in tabel]
+    h.jumlah_iterasi = len(tabel)
+    h.akar, h.konvergen, h.pesan = akar, ok, pesan
+    return selesaikan(h, p, s)
 
-    x0_tengah = (a + b) / 2.0
-    _, err_tengah = f_aman(p.f, x0_tengah)
-    if err_tengah:
-        # fallback: geser sedikit dari titik tengah
-        x0_tengah = a + 0.4 * (b - a)
-    print("\nTebakan awal yang dipakai:")
-    print(f"  Newton-Raphson & Titik Tetap : x0 = {x0_tengah:g} (titik tengah selang)")
-    print(f"  Secant                       : x0 = {a:g}, x1 = {b:g} (ujung selang)")
 
-    print("\nFungsi iterasi g(x) untuk Titik Tetap:")
-    print("  1. Otomatis (kandidat dengan |g'(x0)| terkecil)")
-    print("  2. Pilih / ketik sendiri")
-    pil = _tanya("Pilih (1/2, Enter = 1): ") or "1"
-    if pil == "2":
-        fg = m_titik_tetap.pilih_fungsi_g(p, x0_tengah)
-    else:
-        fg = usulkan_g(p, x0_tengah)[0]
+def metode_posisi_palsu(p, s) -> HasilMetode:
+    nama = "POSISI PALSU (REGULA FALSI)"
+    persamaan = _persamaan_dasar(p) + ["c = b - f(b) * (b - a) / (f(b) - f(a))"]
+    if s.tepat:
+        return hasil_akar_eksak(nama, persamaan, s)
+
+    h = HasilMetode(nama, persamaan, f"Selang awal [a, b] = [{s.a:.6g}, {s.b:.6g}]")
     try:
-        dg0 = abs(fg.dg(x0_tengah))
-    except ArithmeticError:
-        dg0 = float("inf")
-    print(f"  g(x) = {fg.expr}   |   |g'(x0)| = {dg0:.6f}", end="")
-    print("  (syarat konvergen terpenuhi)" if dg0 < 1 else "  (PERINGATAN: |g'(x0)| >= 1, mungkin divergen)")
+        akar, tabel, ok, pesan = mod_posisi_palsu.posisi_palsu(p.f, s.a, s.b, TOLERANSI, TANPA_BATAS)
+    except ArithmeticError as err:
+        return gagal(h, f"Perhitungan berhenti karena galat numerik: {err}")
 
-    hasil: List[dict] = [
-        jalankan_bagi_dua(p, a, b, tol, maks),
-        jalankan_posisi_palsu(p, a, b, tol, maks),
-        jalankan_titik_tetap(p, fg, x0_tengah, tol, maks),
-        jalankan_newton(p, x0_tengah, tol, maks),
-        jalankan_secant(p, a, b, tol, maks),
+    h.baris = [(r[0], r[3], r[6], r[7]) for r in tabel]
+    h.jumlah_iterasi = len(tabel)
+    h.akar, h.konvergen, h.pesan = akar, ok, pesan
+    return selesaikan(h, p, s)
+
+
+def metode_newton_raphson(p, s) -> HasilMetode:
+    nama = "NEWTON-RAPHSON"
+    persamaan = _persamaan_dasar(p) + [
+        f"f'(x) = {p.turunan}",
+        "x(n+1) = x(n) - f(x(n)) / f'(x(n))",
     ]
+    if s.tepat:
+        return hasil_akar_eksak(nama, persamaan, s)
 
-    for h in hasil:
-        print("\n" + GARIS_TIPIS)
-        print(f"  [{h['nomor']}] {h['metode']}")
-        print(GARIS_TIPIS)
-        if h["tabel"]:
-            cetak_tabel_metode(h["nomor"], h["tabel"])
-            print()
-        print(f"  {h['pesan']}")
+    h = HasilMetode(nama, persamaan, f"Tebakan awal x0 = {s.x0:.6g} (titik tengah selang)")
+    xn = s.x0
+    penjaga = PenjagaIterasi(p.f)
+    try:
+        fx = p.f(xn)
+    except ArithmeticError as err:
+        return gagal(h, f"f(x0) tidak terdefinisi: {err}")
+    h.baris.append((0, xn, fx, None))
 
-    ref = akar_referensi(p, a, b)
-    if ref is not None:
-        f_ref, _ = f_aman(p.f, ref)
-        if f_ref is None or abs(f_ref) > 1e-6:
-            ref = None  # bukan akar sebenarnya (mis. asimtot), jangan dipakai sebagai pembanding
-
-    print("\n" + GARIS)
-    print("  RINGKASAN PERBANDINGAN HASIL 5 METODE")
-    print(GARIS)
-    print(f"  f(x) = {p.expr}")
-    print(f"  Selang [{a:g}, {b:g}]  |  Toleransi = {tol:g}  |  Maks iterasi = {maks}")
-    print(GARIS_TIPIS)
-    print(f"{'Metode':<20}{'Akar':>16}{'|f(akar)|':>12}{'Iter':>6}{'Galat akhir':>13}{'Status':>10}")
-    print(GARIS_TIPIS)
-    for h in hasil:
-        akar_s = f"{h['akar']:.10f}" if h["akar"] is not None else "-"
-        fa_s = f"{abs(h['fakar']):.2e}" if h["fakar"] is not None else "-"
-        gal_s = f"{h['galat']:.2e}" if h["galat"] is not None else "-"
-        st = "Sukses" if h["ok"] else "Gagal"
-        print(f"{h['metode']:<20}{akar_s:>16}{fa_s:>12}{h['iterasi']:>6}{gal_s:>13}{st:>10}")
-    print(GARIS_TIPIS)
-
-    if ref is not None:
-        print(f"\n  Akar pembanding (bagi dua presisi tinggi) : {ref:.12f}")
-        print(f"  {'Metode':<20}{'|akar - pembanding|':>22}")
-        for h in hasil:
-            if h["akar"] is not None:
-                print(f"  {h['metode']:<20}{abs(h['akar'] - ref):>22.3e}")
-            else:
-                print(f"  {h['metode']:<20}{'-':>22}")
-
-    sukses = [h for h in hasil if h["ok"]]
-    gagal = [h for h in hasil if not h["ok"]]
-    print("\n  KESIMPULAN")
-    if not sukses:
-        print("  - Tidak ada metode yang berhasil konvergen. Periksa selang / toleransi / persamaan.")
-    else:
-        tercepat = min(sukses, key=lambda h: h["iterasi"])
-        print(f"  - Iterasi paling sedikit   : {tercepat['metode']} ({tercepat['iterasi']} iterasi)")
-        kandidat = [h for h in sukses if h["fakar"] is not None]
-        if kandidat:
-            akurat = min(kandidat, key=lambda h: abs(h["fakar"]))
-            print(f"  - |f(akar)| terkecil       : {akurat['metode']} ({abs(akurat['fakar']):.2e})")
-        akar_sukses = [h["akar"] for h in sukses]
-        selisih = max(akar_sukses) - min(akar_sukses)
-        if selisih < max(10 * tol, 1e-9):
-            print(f"  - Semua metode yang sukses menuju akar yang sama (selisih maks {selisih:.2e}).")
-        else:
-            print(
-                f"  - Akar yang dihasilkan berbeda (selisih maks {selisih:.2e}); "
-                "persamaan mungkin punya lebih dari satu akar di sekitar selang ini."
-            )
-    for h in gagal:
-        baris = h["pesan"].splitlines()
-        alasan = next((b for b in baris if b.startswith("PERINGATAN")), baris[0])
-        print(f"  - {h['metode']} gagal: {alasan}")
-    print(GARIS)
-
-# Menu utama
-def tampilkan_menu(p):
-    print("\n" + GARIS)
-    print("   PENCARIAN AKAR REAL PERSAMAAN NON LINEAR")
-    print(GARIS)
-    print(f"  Persamaan aktif : f(x) = {p.expr}")
-    print(GARIS_TIPIS)
-    print("  1. Metode Bagi Dua")
-    print("  2. Metode Posisi Palsu")
-    print("  3. Metode Iterasi Titik Tetap")
-    print("  4. Metode Newton-Raphson")
-    print("  5. Metode Talibusur / Secant")
-    print("  6. Bandingkan hasil kelima metode")
-    print("  7. Lokalisasi akar (cari selang / tebakan awal)")
-    print("  8. Ganti persamaan")
-    print("  0. Keluar")
-    print(GARIS_TIPIS)
-
-def main():
-    print(GARIS)
-    print("\t\tPROGRAM PENCARIAN AKAR PERSAMAAN NON LINEAR")
-    print("\tBagi Dua | Posisi Palsu | Titik Tetap | Newton-Raphson | Secant")
-    print(GARIS)
-    p = baca_persamaan()
-
-    aksi = {
-        "1": menu_bagi_dua,
-        "2": menu_posisi_palsu,
-        "3": menu_titik_tetap,
-        "4": menu_newton,
-        "5": menu_secant,
-        "6": menu_perbandingan,
-        "7": menu_lokalisasi,
-    }
-
+    i = 0
     while True:
-        tampilkan_menu(p)
-        pil = _tanya("Pilih menu (0-8): ")
-        if pil == "0":
-            print("\nTerima kasih telah menggunakan program. Sampai jumpa!")
-            break
-        elif pil == "8":
-            p = baca_persamaan()
-        elif pil in aksi:
-            try:
-                aksi[pil](p)
-            except BatalInput:
-                print("\n  (Dibatalkan, kembali ke menu utama.)")
-            except KeyboardInterrupt:
-                print("\n  (Dihentikan, kembali ke menu utama.)")
-            except (ArithmeticError, ValueError, OverflowError) as err:
-                print(f"\n  [!] Terjadi galat numerik: {err}")
-            _tanya("\nTekan Enter untuk kembali ke menu...")
+        i += 1
+        try:
+            dfx = p.df(xn)
+            if abs(dfx) < 1e-14:
+                return gagal(h, f"f'({xn:.6g}) = 0, Newton-Raphson tidak dapat dilanjutkan.")
+            x_baru = xn - fx / dfx
+            f_baru = p.f(x_baru)
+            penjaga.periksa(x_baru, f_baru)
+        except ArithmeticError as err:       # termasuk IterasiTerhenti
+            return gagal(h, f"Iterasi berhenti pada langkah ke-{i}: {err}")
+
+        galat = abs(x_baru - xn)
+        h.baris.append((i, x_baru, f_baru, galat))
+        h.jumlah_iterasi = i
+
+        if galat < TOLERANSI or abs(f_baru) < TOLERANSI:
+            h.akar, h.konvergen = x_baru, True
+            h.pesan = f"Konvergen setelah {i} iterasi."
+            return selesaikan(h, p, s)
+        xn, fx = x_baru, f_baru
+
+
+def metode_secant(p, s) -> HasilMetode:
+    nama = "SECANT (TALIBUSUR)"
+    persamaan = _persamaan_dasar(p) + [
+        "x(n+1) = x(n) - f(x(n)) * (x(n) - x(n-1)) / (f(x(n)) - f(x(n-1)))"
+    ]
+    if s.tepat:
+        return hasil_akar_eksak(nama, persamaan, s)
+
+    x0, x1 = s.tebakan_secant
+    h = HasilMetode(nama, persamaan,
+                    f"Dua tebakan awal x0 = {x0:.6g}, x1 = {x1:.6g} (ujung selang)")
+    penjaga = PenjagaIterasi(p.f)
+    try:
+        f0, f1 = p.f(x0), p.f(x1)
+    except ArithmeticError as err:
+        return gagal(h, f"Nilai fungsi di tebakan awal tidak terdefinisi: {err}")
+    h.baris.append((0, x0, f0, None))
+    h.baris.append((1, x1, f1, abs(x1 - x0)))
+
+    if abs(f0) < TOLERANSI or abs(f1) < TOLERANSI:
+        h.akar = x0 if abs(f0) <= abs(f1) else x1
+        h.konvergen, h.pesan = True, "Tebakan awal sudah memenuhi toleransi."
+        return selesaikan(h, p, s)
+
+    i = 1
+    while True:
+        i += 1
+        try:
+            penyebut = f1 - f0
+            if penyebut == 0:
+                return gagal(h, "f(x(n)) = f(x(n-1)): pembagian dengan nol, secant tidak dapat dilanjutkan.")
+            x2 = x1 - f1 * (x1 - x0) / penyebut
+            f2 = p.f(x2)
+            penjaga.periksa(x2, f2)
+        except (ArithmeticError, OverflowError) as err:
+            return gagal(h, f"Iterasi berhenti pada langkah ke-{i}: {err}")
+
+        galat = abs(x2 - x1)
+        h.baris.append((i, x2, f2, galat))
+        h.jumlah_iterasi = i - 1          # dua baris awal adalah tebakan, bukan iterasi
+
+        if galat < TOLERANSI or abs(f2) < TOLERANSI:
+            h.akar, h.konvergen = x2, True
+            h.pesan = f"Konvergen setelah {h.jumlah_iterasi} iterasi."
+            return selesaikan(h, p, s)
+        x0, f0, x1, f1 = x1, f1, x2, f2
+
+
+def metode_titik_tetap(p, s) -> HasilMetode:
+    nama = "ITERASI TITIK TETAP"
+    dasar = _persamaan_dasar(p)
+    if s.tepat:
+        return hasil_akar_eksak(nama, dasar + ["x(n+1) = g(x(n))"], s)
+
+    x0 = s.x0
+    try:
+        kandidat = modul_input.usulkan_g(p, x0)
+    except Exception as err:                      # sympy bisa gagal pada ekspresi aneh
+        h = HasilMetode(nama, dasar + ["x(n+1) = g(x(n))"], f"Tebakan awal x0 = {x0:.6g}")
+        return gagal(h, f"Gagal menyusun fungsi iterasi g(x): {err}")
+
+    percobaan: List[HasilMetode] = []
+    for fg in kandidat:
+        persamaan = dasar + [f"g(x) = {fg.expr}", "x(n+1) = g(x(n))"]
+        try:
+            dg0 = f"{abs(fg.dg(x0)):.4f}"
+        except ArithmeticError:
+            dg0 = "tak terdefinisi"
+        h = HasilMetode(nama, persamaan,
+                        f"Tebakan awal x0 = {x0:.6g} (titik tengah selang), |g'(x0)| = {dg0}")
+        penjaga = PenjagaIterasi(p.f)
+
+        def g_terjaga(x, fg=fg, penjaga=penjaga):
+            penjaga.periksa(x)                    # IterasiTerhenti = ArithmeticError
+            return fg.g(x)
+
+        akar, tabel, ok, pesan = mod_titik_tetap.iterasi_titik_tetap(
+            f=p.f, g=g_terjaga, dg=fg.dg, x0=x0,
+            toleransi=TOLERANSI, maks_iterasi=TANPA_BATAS,
+        )
+        try:
+            f0 = p.f(x0)
+        except ArithmeticError:
+            f0 = None
+        h.baris = [(0, x0, f0, None)] + [(r[0], r[2], r[4], r[5]) for r in tabel]
+        h.jumlah_iterasi = len(tabel)
+        h.akar, h.konvergen, h.pesan = akar, ok, pesan.replace("\n", " ")
+        if h.akar is None and tabel:
+            h.akar, h.fakar = tabel[-1][2], tabel[-1][4]
+        selesaikan(h, p, s)
+        percobaan.append(h)
+        if h.konvergen:
+            if len(percobaan) > 1:
+                h.catatan.append(
+                    f"{len(percobaan) - 1} bentuk g(x) lain dicoba lebih dulu dan tidak konvergen."
+                )
+            return h
+
+    # tidak ada kandidat yang konvergen: tampilkan percobaan pertama (|g'| terkecil)
+    h = percobaan[0]
+    h.catatan.append(
+        f"Seluruh {len(percobaan)} kandidat g(x) otomatis dicoba dan tidak ada yang konvergen."
+    )
+    return h
+
+
+METODE = [
+    ("Bagi Dua (Bisection)", metode_bagi_dua),
+    ("Posisi Palsu (Regula Falsi)", metode_posisi_palsu),
+    ("Newton-Raphson", metode_newton_raphson),
+    ("Secant (Talibusur)", metode_secant),
+    ("Iterasi Titik Tetap", metode_titik_tetap),
+]
+
+
+def jalankan_aman(fungsi_metode, p, s) -> HasilMetode:
+    """Pastikan galat tak terduga tidak membuat program berhenti."""
+    try:
+        return fungsi_metode(p, s)
+    except KeyboardInterrupt:
+        raise
+    except Exception as err:
+        h = HasilMetode("(metode)", [], "")
+        return gagal(h, f"Terjadi galat tak terduga: {type(err).__name__}: {err}")
+
+
+# ----------------------------------------------------------------------------
+# Tampilan
+# ----------------------------------------------------------------------------
+def cetak_tabel_iterasi(baris: List[Tuple]) -> None:
+    kepala = ("Iter", "Hampiran akar x", "f(x)", "Galat")
+    lebar = (6, 20, 16, 14)
+    judul = " ".join(f"{k:>{w}}" for k, w in zip(kepala, lebar))
+    print(judul)
+    print("-" * len(judul))
+    for it, x, fx, galat in baris:
+        print(
+            f"{it:>{lebar[0]}} "
+            f"{x:>{lebar[1]}.10f} "
+            f"{fmt(fx, '.6e'):>{lebar[2]}} "
+            f"{fmt(galat, '.3e'):>{lebar[3]}}"
+        )
+
+
+def cetak_hasil_selang(h: HasilMetode, no: int, total: int, s) -> None:
+    print()
+    garis("-")
+    if s.tepat:
+        print(f"SELANG {no}/{total}  |  akar eksak di x = {s.a:.8g}")
+    else:
+        print(f"SELANG {no}/{total}  |  [{s.a:.6g}, {s.b:.6g}]   "
+              f"f(a) = {s.fa:.3e}   f(b) = {s.fb:.3e}")
+    garis("-")
+    print("Persamaan aktif :")
+    for baris in h.persamaan_aktif:
+        print(f"   {baris}")
+    print(f"Tebakan awal    : {h.tebakan}")
+    print()
+    if h.baris:
+        cetak_tabel_iterasi(h.baris)
+        print()
+    print(f"Hampiran akar   : {'-' if h.akar is None else format(h.akar, '.10f')}")
+    print(f"f(akar)         : {fmt(h.fakar, '.6e')}")
+    print(f"Jumlah iterasi  : {h.jumlah_iterasi}")
+    print(f"Konvergen       : {'YA' if h.konvergen else 'TIDAK'}")
+    print(f"Keterangan      : {h.pesan}")
+    for c in h.catatan:
+        print(f"Catatan         : {c}")
+
+
+def tampilkan_metode(indeks: int, p, daftar) -> None:
+    nama_menu, fungsi_metode = METODE[indeks]
+    print()
+    garis()
+    print(f"METODE {nama_menu.upper()}  -  {len(daftar)} selang hasil lokalisasi")
+    garis()
+    print(f"Toleransi: {TOLERANSI:g}   |   Batas iterasi: tidak ada (berhenti saat hasil ditemukan)")
+
+    jumlah_ok = 0
+    for no, s in enumerate(daftar, start=1):
+        h = jalankan_aman(fungsi_metode, p, s)
+        cetak_hasil_selang(h, no, len(daftar), s)
+        jumlah_ok += h.konvergen
+
+    print()
+    garis()
+    print(f"Ringkasan: {jumlah_ok} dari {len(daftar)} selang konvergen dengan metode {nama_menu}.")
+    garis()
+
+
+def tampilkan_perbandingan(p, daftar) -> None:
+    print()
+    garis()
+    print("PERBANDINGAN KELIMA METODE")
+    garis()
+    print(f"Toleransi: {TOLERANSI:g}   |   Batas iterasi: tidak ada")
+
+    for no, s in enumerate(daftar, start=1):
+        print()
+        if s.tepat:
+            print(f"SELANG {no}/{len(daftar)}  |  akar eksak di x = {s.a:.8g}")
         else:
-            print("  [!] Pilihan tidak valid. Ketik angka 0 sampai 8.")
+            print(f"SELANG {no}/{len(daftar)}  |  [{s.a:.6g}, {s.b:.6g}]")
+        kepala = ("Metode", "Hampiran akar", "f(akar)", "Iterasi", "Konvergen")
+        lebar = (30, 17, 14, 8, 10)
+        judul = " ".join(f"{k:<{lebar[0]}}" if i == 0 else f"{k:>{lebar[i]}}"
+                         for i, k in enumerate(kepala))
+        print(judul)
+        print("-" * len(judul))
+
+        hasil_semua = []
+        for nama_menu, fungsi_metode in METODE:
+            h = jalankan_aman(fungsi_metode, p, s)
+            hasil_semua.append((nama_menu, h))
+            akar_str = "-" if h.akar is None else f"{h.akar:.10f}"
+            print(
+                f"{nama_menu:<{lebar[0]}} "
+                f"{akar_str:>{lebar[1]}} "
+                f"{fmt(h.fakar, '.3e'):>{lebar[2]}} "
+                f"{h.jumlah_iterasi:>{lebar[3]}} "
+                f"{'YA' if h.konvergen else 'TIDAK':>{lebar[4]}}"
+            )
+
+        konv = [(n, h) for n, h in hasil_semua if h.konvergen]
+        if not konv:
+            print("-> Tidak ada metode yang konvergen pada selang ini.")
+            for n, h in hasil_semua:
+                print(f"   * {n}: {h.pesan}")
+        else:
+            if not s.tepat:
+                tercepat = min(h.jumlah_iterasi for _, h in konv)
+                nama_cepat = ", ".join(n for n, h in konv if h.jumlah_iterasi == tercepat)
+                print(f"-> Iterasi paling sedikit: {nama_cepat} ({tercepat} iterasi).")
+            gagal_list = [n for n, h in hasil_semua if not h.konvergen]
+            if gagal_list:
+                print(f"-> Tidak konvergen: {', '.join(gagal_list)}.")
+    print()
+    garis()
+
+
+# ----------------------------------------------------------------------------
+# Langkah 1 & 2: input fungsi dan lokalisasi otomatis
+# ----------------------------------------------------------------------------
+def input_fungsi():
+    print("\nMasukkan fungsi f(x) (variabel x). Contoh: e^x - 5x   |   x^3 - 2x - 5   |   cos(x) = x")
+    while True:
+        teks = tanya("f(x) = ")
+        try:
+            p = modul_input.parse_persamaan(teks)
+        except ParserError as err:
+            print(f"  [ERROR] {err}")
+            continue
+        except Exception as err:
+            print(f"  [ERROR] Persamaan tidak dapat diproses: {err}")
+            continue
+        print(f"  Terbaca: {p}")
+        return p
+
+
+def lokalisasi_otomatis(p):
+    """Mencoba beberapa rentang/step sampai selang ditemukan."""
+    semua_tak_terdefinisi = True
+    for x_min, x_max, step in TAHAP_LOKALISASI:
+        try:
+            daftar, tabel, ditemukan, pesan = mod_lokalisasi.lokalisasi_akar(p, x_min, x_max, step)
+        except Exception as err:
+            print(f"  [ERROR] Lokalisasi gagal pada [{x_min:g}, {x_max:g}]: {err}")
+            continue
+        if any(baris[2] is not None for baris in tabel):
+            semua_tak_terdefinisi = False
+        if ditemukan:
+            return daftar, (x_min, x_max, step), pesan, tabel      # <-- tambah tabel
+    if semua_tak_terdefinisi:
+        return [], None, "Fungsi tidak terdefinisi (bukan bilangan real) di seluruh rentang yang diperiksa.", []
+    ujung = TAHAP_LOKALISASI[-1]
+    return [], None, (
+        f"Tidak ditemukan perubahan tanda hingga rentang [{ujung[0]:g}, {ujung[1]:g}] "
+        "(kemungkinan fungsi tidak punya akar real, atau akarnya berupa akar kembar/singgung sumbu x)."
+    ), []                                                          # <-- tambah []
+
+
+def tampilkan_lokalisasi(daftar, tahap, tabel) -> None:
+    print()
+    garis()
+    print("HASIL LOKALISASI AKAR OTOMATIS")
+    garis()
+    print(f"Rentang diperiksa : [{tahap[0]:g}, {tahap[1]:g}] dengan langkah {tahap[2]:g}")
+    print("\n--- Tabel Iterasi Lokalisasi (Metode Tabulasi) ---")
+    mod_lokalisasi.cetak_tabel(tabel)
+    mod_lokalisasi.cetak_daftar_selang(daftar)
+
+
+# ----------------------------------------------------------------------------
+# Menu
+# ----------------------------------------------------------------------------
+def cetak_menu() -> None:
+    print()
+    garis()
+    print("MENU PILIHAN METODE")
+    garis()
+    for i, (nama, _) in enumerate(METODE, start=1):
+        print(f"  {i}. {nama}")
+    print("  6. Perbandingan kelima metode")
+    print("  7. Ganti fungsi (input fungsi baru)")
+    print("  0. Keluar")
+
+
+def menu_utama(p, daftar) -> bool:
+    """Mengembalikan True bila pengguna ingin mengganti fungsi, False bila keluar."""
+    while True:
+        cetak_menu()
+        pilihan = tanya("Pilih menu (0-7): ").strip()
+
+        if pilihan == "":
+            print("  [ERROR] Pilihan tidak boleh kosong. Ketik angka 0 sampai 7.")
+            continue
+        if not pilihan.isdigit():
+            print(f"  [ERROR] '{pilihan}' bukan angka. Ketik angka 0 sampai 7.")
+            continue
+
+        nomor = int(pilihan)
+        if nomor == 0:
+            return False
+        if nomor == 7:
+            return True
+        if not 1 <= nomor <= 6:
+            print(f"  [ERROR] Menu {nomor} tidak tersedia. Pilih 0 sampai 7.")
+            continue
+
+        try:
+            if nomor == 6:
+                tampilkan_perbandingan(p, daftar)
+            else:
+                tampilkan_metode(nomor - 1, p, daftar)
+        except KeyboardInterrupt:
+            print("\n  Perhitungan dihentikan oleh pengguna. Kembali ke menu.")
+
+
+def main() -> None:
+    print("=" * LEBAR)
+    print("PENCARIAN AKAR PERSAMAAN NON-LINEAR".center(LEBAR))
+    print("Bagi Dua | Posisi Palsu | Newton-Raphson | Secant | Titik Tetap".center(LEBAR))
+    print("=" * LEBAR)
+
+    try:
+        while True:
+            p = input_fungsi()
+            print("\nMelakukan lokalisasi akar otomatis ...")
+            daftar, tahap, pesan, tabel_lokalisasi = lokalisasi_otomatis(p)
+
+            if not daftar:
+                print(f"\n[PERINGATAN] {pesan}")
+                print("Silakan masukkan fungsi lain.")
+                continue
+
+            tampilkan_lokalisasi(daftar, tahap, tabel_lokalisasi)
+            if not menu_utama(p, daftar):
+                break
+    except KeluarProgram:
+        pass
+
+    print("\nTerima kasih telah menggunakan program. Program selesai.")
+
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\n\nProgram dihentikan pengguna.")
+    main()
